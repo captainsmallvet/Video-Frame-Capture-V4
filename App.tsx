@@ -778,17 +778,22 @@ const App: React.FC = () => {
     };
 
     // --- VIDEO HANDLERS ---
+    const videoFileRef = useRef<File | null>(null);
+    const isCapturingRef = useRef<boolean>(false);
+
     const handleFileChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
         setError('');
         setFrames([]);
+        videoFileRef.current = null;
         if (videoSrc) {
             URL.revokeObjectURL(videoSrc);
             setVideoSrc(null);
         }
         if (file) {
-            if (file.type === 'video/mp4') {
+            if (file.type === 'video/mp4' || file.name.toLowerCase().endsWith('.mp4')) {
                 const videoUrl = URL.createObjectURL(file);
+                videoFileRef.current = file;
                 setVideoSrc(videoUrl);
                 setVideoFileName(file.name);
             } else {
@@ -800,8 +805,6 @@ const App: React.FC = () => {
     const handleUploadAreaClick = useCallback(() => {
         fileInputRef.current?.click();
     }, []);
-    
-    const isCapturingRef = useRef<boolean>(false);
 
     useEffect(() => {
         if (videoSrc && videoRef.current) {
@@ -974,8 +977,8 @@ const App: React.FC = () => {
                 setIsPlaying(false);
             }
 
-            // 2. Run 4-stage pixel-verified capture pipeline (Canvas2D -> ImageBitmap -> WebGL -> Decoder Nudge)
-            const captureResult = await captureVideoFrameBulletproof(video, fps, duration);
+            // 2. Run 5-stage pixel-verified capture pipeline (Canvas2D -> ImageBitmap -> WebGL -> Decoder Nudge -> WebCodecs Software MP4 Decode)
+            const captureResult = await captureVideoFrameBulletproof(video, fps, duration, videoFileRef.current);
             setCurrentTime(video.currentTime);
 
             const originalNameWithoutExt = videoFileName.split('.').slice(0, -1).join('.') || videoFileName || 'video';

@@ -1,14 +1,21 @@
 /**
  * Bulletproof Cross-Browser Video Frame Capture Utilities
  * Specifically handles Firefox Gecko media decoder / seeking / GPU surface readback quirks
- * so captured frames are never blank/transparent/black unless the frame itself is truly black.
+ * (including black frames and WebGL/NV12 solid-purple artifacts) by cascading through:
+ * 1. Canvas 2D drawImage (after full seeked + rVFC + double-rAF synchronization)
+ * 2. ImageBitmap extraction
+ * 3. WebGL GPU texture copy (strictly validated against solid-color corruption)
+ * 4. Decoder Wake-up Nudge (muted micro play/pause + Canvas2D/ImageBitmap)
+ * 5. WebCodecs Software MP4 Frame Decoder (mp4box + VideoDecoder prefer-software)
  */
+
+import { createFile, DataStream, Endianness, MP4BoxBuffer, type Sample } from 'mp4box';
 
 export interface FrameCaptureResult {
   dataUrl: string;
   width: number;
   height: number;
-  method: 'canvas2d' | 'imagebitmap' | 'webgl' | 'nudged-canvas2d' | 'nudged-webgl';
+  method: 'canvas2d' | 'imagebitmap' | 'webgl' | 'nudged-canvas2d' | 'webcodecs-software';
   isSolidBlack: boolean;
   isFirefox: boolean;
 }
@@ -50,7 +57,6 @@ async function waitForVideoFrameReady(video: HTMLVideoElement, timeoutMs = 2500)
     });
   }
 
-  // Give Firefox/Gecko compositor time to paint the newly decoded frame into its ImageContainer
   if ('requestVideoFrameCallback' in video) {
     await new Promise<void>((resolve) => {
       let called = false;
@@ -65,7 +71,6 @@ async function waitForVideoFrameReady(video: HTMLVideoElement, timeoutMs = 2500)
       } catch {
         finish();
       }
-      // On paused videos, requestVideoFrameCallback may not fire unless a frame was just presented
       setTimeout(finish, 120);
     });
   }
@@ -78,22 +83,31 @@ async function waitForVideoFrameReady(video: HTMLVideoElement, timeoutMs = 2500)
   });
 }
 
+interface PixelInspection {
+  allTransparent: boolean;
+  allBlack: boolean;
+  isUniformColor: boolean;
+}
+
 /**
- * Inspects a sample grid of pixels on a 2D canvas to determine whether:
- * - allTransparent: every sampled pixel has alpha === 0 (drawImage failed / frame buffer empty)
- * - allBlack: every sampled pixel has RGB near zero (r<=2, g<=2, b<=2)
+ * Inspects a 16x16 grid across the canvas to detect:
+ * - allTransparent: every pixel has alpha === 0 (blank/unpainted buffer)
+ * - allBlack: every pixel is near black (r<=3, g<=3, b<=3)
+ * - isUniformColor: every pixel has identical/flat RGB (catches Firefox WebGL/YUV solid-purple or solid-green glitches)
  */
 function inspectCanvasPixels(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number
-): { allTransparent: boolean; allBlack: boolean } {
+): PixelInspection {
   try {
-    // Sample a fast 16x16 grid across the interior of the frame (avoids allocating full 4K ImageData)
     const cols = 16;
     const rows = 16;
     let hasAlpha = false;
     let hasColor = false;
+    let minR = 255, maxR = 0;
+    let minG = 255, maxG = 0;
+    let minB = 255, maxB = 0;
 
     for (let r = 1; r <= rows; r++) {
       const y = Math.min(height - 1, Math.floor((r / (rows + 1)) * height));
@@ -109,29 +123,36 @@ function inspectCanvasPixels(
         if (alpha > 0) hasAlpha = true;
         if (red > 3 || green > 3 || blue > 3) hasColor = true;
 
-        if (hasAlpha && hasColor) {
-          return { allTransparent: false, allBlack: false };
-        }
+        if (red < minR) minR = red;
+        if (red > maxR) maxR = red;
+        if (green < minG) minG = green;
+        if (green > maxG) maxG = green;
+        if (blue < minB) minB = blue;
+        if (blue > maxB) maxB = blue;
       }
     }
+
+    const isUniformColor =
+      maxR - minR <= 4 &&
+      maxG - minG <= 4 &&
+      maxB - minB <= 4;
 
     return {
       allTransparent: !hasAlpha,
       allBlack: !hasColor,
+      isUniformColor,
     };
   } catch {
-    // If security/tainted error occurs, skip inspection
-    return { allTransparent: false, allBlack: false };
+    return { allTransparent: false, allBlack: false, isUniformColor: false };
   }
 }
 
-// Reusable singleton WebGL offscreen canvas to avoid exhausting browser WebGL contexts
 let cachedWebglCanvas: HTMLCanvasElement | null = null;
 
 /**
- * Fallback 2: Extracts a video frame via WebGL GPU texture upload (`texImage2D`)
- * In Firefox, Canvas 2D CPU readback can sometimes return black for GPU-decoded frames
- * while WebGL `texImage2D(..., video)` reads the GPU surface directly.
+ * Extracts a video frame via WebGL GPU texture upload (`texImage2D`).
+ * Note: In some Firefox GPU drivers this can output solid purple on YUV textures,
+ * so callers MUST verify `!isUniformColor` before accepting the result.
  */
 function drawVideoViaWebGL(
   video: HTMLVideoElement,
@@ -234,7 +255,6 @@ function drawVideoViaWebGL(
     targetCtx.clearRect(0, 0, width, height);
     targetCtx.drawImage(glCanvas, 0, 0, width, height);
 
-    // Cleanup per-call GL objects while keeping context alive
     gl.deleteTexture(tex);
     gl.deleteBuffer(posBuf);
     gl.deleteBuffer(uvBuf);
@@ -248,9 +268,6 @@ function drawVideoViaWebGL(
   }
 }
 
-/**
- * Fallback 1: Extracts frame using createImageBitmap(video) which forces synchronous texture realization in Gecko.
- */
 async function drawVideoViaImageBitmap(
   video: HTMLVideoElement,
   targetCtx: CanvasRenderingContext2D,
@@ -270,12 +287,194 @@ async function drawVideoViaImageBitmap(
 }
 
 /**
- * Executes a multi-stage capture pipeline to extract a sharp, non-blank frame from <video>.
+ * Extracts codec description bytes (avcC / hvcC / vpcC / av1C) from an MP4 track sample entry
+ * for WebCodecs VideoDecoderConfig.description.
+ */
+function getCodecDescription(mp4File: ReturnType<typeof createFile>, trackId: number): Uint8Array | undefined {
+  const trak = mp4File.getTrackById(trackId);
+  const entry = trak?.mdia?.minf?.stbl?.stsd?.entries?.[0] as any;
+  if (!entry) return undefined;
+
+  const box = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
+  if (!box) return undefined;
+
+  const stream = new DataStream(undefined, 0, Endianness.BIG_ENDIAN);
+  box.write(stream);
+  const headerSize = box.hdr_size || 8;
+  const totalBytes = stream.getPosition();
+  if (!stream.buffer || totalBytes <= headerSize) return undefined;
+
+  return new Uint8Array(stream.buffer.slice(headerSize, totalBytes));
+}
+
+/**
+ * Stage 5: Pure Software MP4 Frame Extraction via mp4box + WebCodecs VideoDecoder (`prefer-software`).
+ * Completely bypasses Firefox's <video> hardware GPU texture readback limitations.
+ */
+async function drawVideoViaWebCodecsSoftware(
+  sourceBlob: Blob,
+  targetTimeSec: number,
+  targetCtx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): Promise<boolean> {
+  if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+    return false;
+  }
+
+  try {
+    const mp4File = createFile(false);
+
+    let readyInfo: ReturnType<typeof mp4File.getInfo> | null = null;
+    mp4File.onReady = (info) => {
+      readyInfo = info;
+    };
+
+    // Stream chunks into mp4box (keeping metadata only, mdat discarded) until moov/info is parsed
+    const CHUNK_SIZE = 1024 * 1024 * 2; // 2MB chunks
+    let offset = 0;
+    let safetySteps = 0;
+
+    while (offset < sourceBlob.size && safetySteps < 2000) {
+      safetySteps++;
+      const end = Math.min(sourceBlob.size, offset + CHUNK_SIZE);
+      const sliceBuf = await sourceBlob.slice(offset, end).arrayBuffer();
+      const mp4Buf = MP4BoxBuffer.fromArrayBuffer(sliceBuf, offset);
+      const nextOffset = mp4File.appendBuffer(mp4Buf, end >= sourceBlob.size);
+
+      if (readyInfo && (!nextOffset || nextOffset >= sourceBlob.size)) {
+        break;
+      }
+      // Once readyInfo is parsed for standard non-fragmented MP4, check if samples are already populated
+      if (readyInfo && readyInfo.videoTracks.length > 0) {
+        const trackSamples = mp4File.getTrackSamplesInfo(readyInfo.videoTracks[0].id);
+        if (trackSamples && trackSamples.length > 0 && !readyInfo.isFragmented) {
+          break;
+        }
+      }
+
+      if (typeof nextOffset === 'number' && nextOffset > offset) {
+        offset = nextOffset;
+      } else {
+        offset = end;
+      }
+    }
+
+    mp4File.flush();
+    const info = readyInfo || mp4File.getInfo();
+    const videoTrack = info?.videoTracks?.[0];
+    if (!videoTrack) return false;
+
+    const samples: Sample[] = mp4File.getTrackSamplesInfo(videoTrack.id);
+    if (!samples || samples.length === 0) return false;
+
+    const timescale = videoTrack.timescale || samples[0].timescale || 90000;
+
+    // 1. Find the sample whose composition timestamp (cts) is closest to targetTimeSec
+    let targetIdx = 0;
+    let minTimeDiff = Infinity;
+    for (let i = 0; i < samples.length; i++) {
+      const sampleTimeSec = samples[i].cts / (samples[i].timescale || timescale);
+      const diff = Math.abs(sampleTimeSec - targetTimeSec);
+      if (diff < minTimeDiff) {
+        minTimeDiff = diff;
+        targetIdx = i;
+      }
+    }
+
+    // 2. Walk backward in decode order to the nearest preceding sync sample (keyframe / IDR)
+    let keyframeIdx = targetIdx;
+    while (keyframeIdx > 0 && !samples[keyframeIdx].is_sync) {
+      keyframeIdx--;
+    }
+
+    // Include a small B-frame lookahead after targetIdx so VideoDecoder outputs the reordered target frame
+    const endIdx = Math.min(samples.length - 1, targetIdx + 8);
+    const targetSample = samples[targetIdx];
+    const targetTsUs = Math.round((targetSample.cts / (targetSample.timescale || timescale)) * 1_000_000);
+
+    const description = getCodecDescription(mp4File, videoTrack.id);
+    const baseConfig: VideoDecoderConfig = {
+      codec: videoTrack.codec,
+      codedWidth: videoTrack.video?.width || width,
+      codedHeight: videoTrack.video?.height || height,
+      ...(description ? { description } : {}),
+    };
+
+    // Prefer software decoding explicitly so Firefox doesn't use an unreadable GPU surface
+    let activeConfig: VideoDecoderConfig = { ...baseConfig, hardwareAcceleration: 'prefer-software' };
+    let support = await VideoDecoder.isConfigSupported(activeConfig).catch(() => ({ supported: false }));
+    if (!support.supported) {
+      activeConfig = { ...baseConfig, hardwareAcceleration: 'no-preference' };
+      support = await VideoDecoder.isConfigSupported(activeConfig).catch(() => ({ supported: false }));
+      if (!support.supported) {
+        return false;
+      }
+    }
+
+    let bestFrame: VideoFrame | null = null;
+    let bestTsDiff = Infinity;
+    let decodeError: unknown = null;
+
+    const decoder = new VideoDecoder({
+      output: (frame: VideoFrame) => {
+        const diff = Math.abs((frame.timestamp ?? 0) - targetTsUs);
+        if (diff < bestTsDiff) {
+          if (bestFrame) bestFrame.close();
+          bestFrame = frame;
+          bestTsDiff = diff;
+        } else {
+          frame.close();
+        }
+      },
+      error: (err) => {
+        decodeError = err;
+      },
+    });
+
+    decoder.configure(activeConfig);
+
+    for (let i = keyframeIdx; i <= endIdx; i++) {
+      const s = samples[i];
+      const sTimescale = s.timescale || timescale;
+      const chunkBytes = await sourceBlob.slice(s.offset, s.offset + s.size).arrayBuffer();
+      const chunk = new EncodedVideoChunk({
+        type: s.is_sync ? 'key' : 'delta',
+        timestamp: Math.round((s.cts / sTimescale) * 1_000_000),
+        duration: Math.round((s.duration / sTimescale) * 1_000_000),
+        data: chunkBytes,
+      });
+      decoder.decode(chunk);
+    }
+
+    await decoder.flush();
+    decoder.close();
+
+    if (decodeError || !bestFrame) {
+      if (bestFrame) (bestFrame as VideoFrame).close();
+      return false;
+    }
+
+    const finalFrame = bestFrame as VideoFrame;
+    targetCtx.clearRect(0, 0, width, height);
+    targetCtx.drawImage(finalFrame, 0, 0, width, height);
+    finalFrame.close();
+
+    return true;
+  } catch (err) {
+    console.warn('WebCodecs software fallback failed:', err);
+    return false;
+  }
+}
+
+/**
+ * Executes a multi-stage capture pipeline to extract a sharp, non-blank, non-corrupted frame.
  */
 export async function captureVideoFrameBulletproof(
   video: HTMLVideoElement,
   fps: number,
-  explicitDuration?: number
+  explicitDuration?: number,
+  sourceBlob?: Blob | null
 ): Promise<FrameCaptureResult> {
   const isFirefox = detectFirefox();
   const videoDuration = explicitDuration || video.duration || 0;
@@ -293,13 +492,12 @@ export async function captureVideoFrameBulletproof(
     const maxSafeTime = Math.max(0, videoDuration - 0.005);
     const exactCenterTime = Math.max(0, Math.min(maxSafeTime, (currentFrameNum * frameDuration) + (frameDuration * 0.5)));
 
-    // Only seek if we are significantly off-frame (> half frame or different frame)
     if (Math.abs(video.currentTime - exactCenterTime) > frameDuration * 0.35 || video.seeking) {
       video.currentTime = exactCenterTime;
     }
   }
 
-  // 3. Wait properly (up to 2500ms) for Firefox seeking & decoding to settle completely
+  // 3. Wait properly for seeking & decoding to settle completely
   await waitForVideoFrameReady(video, 2500);
 
   const width = video.videoWidth || video.clientWidth || 1280;
@@ -318,11 +516,14 @@ export async function captureVideoFrameBulletproof(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
+  const isAcceptableFrame = (check: PixelInspection) =>
+    !check.allTransparent && !check.isUniformColor;
+
   // --- STAGE 1: Standard Canvas 2D drawImage ---
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(video, 0, 0, width, height);
   let check = inspectCanvasPixels(ctx, width, height);
-  if (!check.allTransparent && !check.allBlack) {
+  if (isAcceptableFrame(check)) {
     return {
       dataUrl: canvas.toDataURL('image/png'),
       width,
@@ -333,11 +534,10 @@ export async function captureVideoFrameBulletproof(
     };
   }
 
-  // --- STAGE 2: ImageBitmap Extraction (Forces Gecko texture copy) ---
-  const bitmapOk = await drawVideoViaImageBitmap(video, ctx, width, height);
-  if (bitmapOk) {
+  // --- STAGE 2: ImageBitmap Extraction ---
+  if (await drawVideoViaImageBitmap(video, ctx, width, height)) {
     check = inspectCanvasPixels(ctx, width, height);
-    if (!check.allTransparent && !check.allBlack) {
+    if (isAcceptableFrame(check)) {
       return {
         dataUrl: canvas.toDataURL('image/png'),
         width,
@@ -349,11 +549,10 @@ export async function captureVideoFrameBulletproof(
     }
   }
 
-  // --- STAGE 3: WebGL GPU Texture Copy ---
-  const webglOk = drawVideoViaWebGL(video, ctx, width, height);
-  if (webglOk) {
+  // --- STAGE 3: WebGL GPU Texture Copy (Strictly reject solid-color/purple YUV glitches) ---
+  if (drawVideoViaWebGL(video, ctx, width, height)) {
     check = inspectCanvasPixels(ctx, width, height);
-    if (!check.allTransparent && !check.allBlack) {
+    if (isAcceptableFrame(check)) {
       return {
         dataUrl: canvas.toDataURL('image/png'),
         width,
@@ -365,21 +564,19 @@ export async function captureVideoFrameBulletproof(
     }
   }
 
-  // --- STAGE 4: Decoder Nudge (Muted micro-play or ±1ms seek nudge for stalled Firefox decoder) ---
+  // --- STAGE 4: Decoder Nudge (Muted micro-play/pause or seek nudge for stalled Firefox decoder) ---
   const prevTime = video.currentTime;
   const prevMuted = video.muted;
   try {
-    // Try micro seek nudge within the same frame
     const nudgeTime = prevTime > 0.01 ? prevTime - 0.002 : Math.min(videoDuration, prevTime + 0.002);
     video.currentTime = nudgeTime;
     await waitForVideoFrameReady(video, 1500);
 
-    // If still stalled, do a silent single-frame play/pause wake-up
     ctx.clearRect(0, 0, width, height);
     ctx.drawImage(video, 0, 0, width, height);
     check = inspectCanvasPixels(ctx, width, height);
 
-    if (check.allTransparent || check.allBlack) {
+    if (!isAcceptableFrame(check)) {
       video.muted = true;
       await video.play().catch(() => {});
       await new Promise<void>((r) => setTimeout(r, 60));
@@ -389,32 +586,9 @@ export async function captureVideoFrameBulletproof(
       ctx.clearRect(0, 0, width, height);
       ctx.drawImage(video, 0, 0, width, height);
       check = inspectCanvasPixels(ctx, width, height);
+    }
 
-      if (!check.allTransparent && !check.allBlack) {
-        return {
-          dataUrl: canvas.toDataURL('image/png'),
-          width,
-          height,
-          method: 'nudged-canvas2d',
-          isSolidBlack: false,
-          isFirefox,
-        };
-      }
-
-      if (drawVideoViaWebGL(video, ctx, width, height)) {
-        check = inspectCanvasPixels(ctx, width, height);
-        if (!check.allTransparent && !check.allBlack) {
-          return {
-            dataUrl: canvas.toDataURL('image/png'),
-            width,
-            height,
-            method: 'nudged-webgl',
-            isSolidBlack: false,
-            isFirefox,
-          };
-        }
-      }
-    } else {
+    if (isAcceptableFrame(check)) {
       return {
         dataUrl: canvas.toDataURL('image/png'),
         width,
@@ -431,20 +605,56 @@ export async function captureVideoFrameBulletproof(
     }
   }
 
-  // Re-draw final canvas state cleanly
-  if (check.allTransparent) {
-    // Wait: if canvas is STILL 100% transparent (alpha = 0), Firefox's hardware decoder blocked readback completely
+  // --- STAGE 5: Pure Software MP4 Decode via mp4box + WebCodecs VideoDecoder ---
+  // Bypasses Firefox GPU hardware-surface black/purple readback issues completely
+  let resolvedBlob: Blob | null = sourceBlob ?? null;
+  if (!resolvedBlob && video.currentSrc) {
+    try {
+      resolvedBlob = await fetch(video.currentSrc).then((r) => r.blob());
+    } catch {
+      resolvedBlob = null;
+    }
+  }
+
+  if (resolvedBlob) {
+    const webcodecsOk = await drawVideoViaWebCodecsSoftware(
+      resolvedBlob,
+      prevTime,
+      ctx,
+      width,
+      height
+    );
+    if (webcodecsOk) {
+      check = inspectCanvasPixels(ctx, width, height);
+      if (!check.allTransparent) {
+        return {
+          dataUrl: canvas.toDataURL('image/png'),
+          width,
+          height,
+          method: 'webcodecs-software',
+          isSolidBlack: check.allBlack,
+          isFirefox,
+        };
+      }
+    }
+  }
+
+  // Re-draw clean Canvas2D one last time so we never accidentally return a purple WebGL glitch
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(video, 0, 0, width, height);
+  check = inspectCanvasPixels(ctx, width, height);
+
+  if (check.allTransparent || (check.isUniformColor && !check.allBlack)) {
     throw new Error(
       isFirefox
-        ? 'Firefox blocked reading pixels from the video decoder (empty/transparent buffer). Try disabling Hardware Acceleration in Firefox Settings or convert video to standard 8-bit H.264 MP4.'
-        : 'Video frame buffer was empty during capture. Please wait a moment and try again.'
+        ? 'Firefox blocked reading pixels from the video decoder (GPU hardware readback limitation). Try disabling "Use hardware acceleration when available" in Firefox Settings or use Chrome/Edge.'
+        : 'Video frame buffer could not be read cleanly. Please try again after seeking.'
     );
   }
 
-  // Otherwise it's opaque black (rgba(0,0,0,255)) — either a genuine black frame or Firefox GPU hardware readback returning black
   const dataUrl = canvas.toDataURL('image/png');
   if (!dataUrl || dataUrl === 'data:,') {
-    throw new Error('Canvas generated empty data URL. Video source may be restricted.');
+    throw new Error('Canvas generated empty data URL.');
   }
 
   return {
