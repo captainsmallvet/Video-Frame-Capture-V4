@@ -16,6 +16,7 @@ import { ApiKeyModal } from './components/ApiKeyModal';
 import { PreviewControls, PreviewFitMode } from './components/PreviewControls';
 import { ImageLightboxModal } from './components/ImageLightboxModal';
 import { executionTracker } from './services/executionTracker';
+import { captureVideoFrameBulletproof } from './src/utils/videoCaptureUtils';
 
 // --- FRAME INTERFACE ---
 interface Frame {
@@ -232,7 +233,10 @@ const VideoPlayer: React.FC<{
                     <video
                         ref={videoRef} 
                         key={src} 
+                        src={src}
                         autoPlay
+                        playsInline
+                        preload="auto"
                         style={{
                             transform: fitMode === 'custom-zoom' ? `scale(${zoom / 100})` : 'none',
                             transformOrigin: 'center center',
@@ -251,7 +255,6 @@ const VideoPlayer: React.FC<{
                         onLoadedMetadata={onLoadedMetadata} 
                         onEnded={onEnded}
                     >
-                        <source src={src} type="video/mp4" />
                         Your browser does not support the video tag.
                     </video>
                 </div>
@@ -798,25 +801,36 @@ const App: React.FC = () => {
         fileInputRef.current?.click();
     }, []);
     
+    const isCapturingRef = useRef<boolean>(false);
+
     useEffect(() => {
         if (videoSrc && videoRef.current) {
             setIsPlaying(true);
             setCurrentTime(0);
             setDuration(0);
+        }
+    }, [videoSrc]);
+
+    useEffect(() => {
+        if (videoRef.current) {
             videoRef.current.volume = volume;
             videoRef.current.muted = isMuted;
         }
-    }, [videoSrc, isMuted, volume]);
+    }, [volume, isMuted, videoSrc]);
     
     // --- FRAME SNAPPING & VIDEO PLAYER HANDLERS ---
     // Snap to the exact center of the nearest frame for the crispest possible frame display
     const snapToNearestFrame = useCallback(() => {
-        if (!videoRef.current) return;
+        if (!videoRef.current || isCapturingRef.current) return;
         const video = videoRef.current;
+        const videoDuration = duration || video.duration || 0;
+        if (videoDuration <= 0) return;
+
         const frameDuration = 1 / fps;
-        const totalFrames = Math.max(1, Math.floor((duration || video.duration || 0) * fps));
+        const totalFrames = Math.max(1, Math.floor(videoDuration * fps));
         const nearestFrameIndex = Math.max(0, Math.min(totalFrames - 1, Math.round(video.currentTime * fps)));
-        const exactCenterTime = Math.max(0, Math.min(duration || video.duration || 0, (nearestFrameIndex * frameDuration) + (frameDuration * 0.5)));
+        const maxSafeTime = Math.max(0, videoDuration - 0.005);
+        const exactCenterTime = Math.max(0, Math.min(maxSafeTime, (nearestFrameIndex * frameDuration) + (frameDuration * 0.5)));
         
         if (Math.abs(video.currentTime - exactCenterTime) > 0.001) {
             video.currentTime = exactCenterTime;
@@ -947,10 +961,11 @@ const App: React.FC = () => {
         setVideoZoom(100);
     };
 
-    // --- BULLETPROOF FRAME-ACCURATE CAPTURE (100% UNBLURRED NATIVE FRAME) ---
+    // --- BULLETPROOF FRAME-ACCURATE CAPTURE (CROSS-BROWSER + FIREFOX GPU/SEEK RESILIENT) ---
     const handleCaptureFrame = async () => {
-        if (!videoRef.current) return;
+        if (!videoRef.current || isCapturingRef.current) return;
         const video = videoRef.current;
+        isCapturingRef.current = true;
         
         try {
             // 1. If currently playing, pause immediately to freeze exact frame buffer
@@ -959,82 +974,34 @@ const App: React.FC = () => {
                 setIsPlaying(false);
             }
 
-            // 2. Ensure exact frame center alignment for maximum clarity
-            const frameDuration = 1 / fps;
-            const totalFrames = Math.max(1, Math.floor((duration || video.duration || 0) * fps));
-            const currentFrameNum = Math.max(0, Math.min(totalFrames - 1, Math.round(video.currentTime * fps)));
-            const exactCenterTime = Math.max(0, Math.min(duration || video.duration || 0, (currentFrameNum * frameDuration) + (frameDuration * 0.5)));
-
-            if (Math.abs(video.currentTime - exactCenterTime) > 0.002) {
-                video.currentTime = exactCenterTime;
-                setCurrentTime(exactCenterTime);
-                await new Promise<void>((resolve) => {
-                    const onSeeked = () => {
-                        video.removeEventListener('seeked', onSeeked);
-                        resolve();
-                    };
-                    video.addEventListener('seeked', onSeeked, { once: true });
-                    setTimeout(resolve, 150);
-                });
-            } else if (video.seeking || video.readyState < 2) {
-                await new Promise<void>((resolve) => {
-                    const onReady = () => {
-                        video.removeEventListener('seeked', onReady);
-                        video.removeEventListener('loadeddata', onReady);
-                        resolve();
-                    };
-                    video.addEventListener('seeked', onReady, { once: true });
-                    video.addEventListener('loadeddata', onReady, { once: true });
-                    setTimeout(resolve, 150);
-                });
-            }
-
-            // 3. One animation frame tick to allow rendering pipeline to flush
-            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-
-            // 4. Always captures from native videoWidth and videoHeight at full resolution
-            const width = video.videoWidth || video.clientWidth || 1280;
-            const height = video.videoHeight || video.clientHeight || 720;
-
-            if (width === 0 || height === 0) {
-                throw new Error("Video dimensions not ready yet. Please try again after seeking.");
-            }
-
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-                throw new Error("Could not initialize 2D canvas context.");
-            }
-            
-            // Ensure highest image smoothing quality
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            
-            const dataUrl = canvas.toDataURL('image/png');
-            if (!dataUrl || dataUrl === 'data:,') {
-                throw new Error("Canvas generated empty data URL. Video source may be restricted.");
-            }
+            // 2. Run 4-stage pixel-verified capture pipeline (Canvas2D -> ImageBitmap -> WebGL -> Decoder Nudge)
+            const captureResult = await captureVideoFrameBulletproof(video, fps, duration);
+            setCurrentTime(video.currentTime);
 
             const originalNameWithoutExt = videoFileName.split('.').slice(0, -1).join('.') || videoFileName || 'video';
-            const capturedFrameIndex = currentFrameNum;
+            const capturedFrameNum = Math.floor(video.currentTime * fps);
             
             const newFrame: Frame = {
                 id: crypto.randomUUID ? crypto.randomUUID() : `frame-${Date.now()}`,
-                src: dataUrl,
-                title: `Captured Frame #${currentFrameNum} (${canvas.width}×${canvas.height})`,
+                src: captureResult.dataUrl,
+                title: `Captured Frame #${capturedFrameNum} (${captureResult.width}×${captureResult.height})`,
                 prompt: '',
                 originalFileName: `${formatTimeForFilename(video.currentTime, fps)} - ${originalNameWithoutExt}.png`,
-                naturalWidth: canvas.width,
-                naturalHeight: canvas.height,
-                frameIndex: currentFrameNum
+                naturalWidth: captureResult.width,
+                naturalHeight: captureResult.height,
+                frameIndex: capturedFrameNum
             };
             
             setFrames(prev => [newFrame, ...prev]);
-            setSuccessNotice(`✓ Frame #${currentFrameNum} captured successfully (${canvas.width}×${canvas.height})!`);
-            setTimeout(() => setSuccessNotice(''), 3000);
+
+            if (captureResult.isSolidBlack && captureResult.isFirefox) {
+                setSuccessNotice(`Captured Frame #${capturedFrameNum} (Black frame detected — if the video isn't black here, try disabling Firefox Hardware Acceleration in Settings).`);
+                setTimeout(() => setSuccessNotice(''), 6000);
+            } else {
+                const fallbackLabel = captureResult.method !== 'canvas2d' ? ` via ${captureResult.method}` : '';
+                setSuccessNotice(`✓ Frame #${capturedFrameNum} captured successfully (${captureResult.width}×${captureResult.height}${fallbackLabel})!`);
+                setTimeout(() => setSuccessNotice(''), 3000);
+            }
 
             // Auto-jump to Captured Image Preview
             setTimeout(() => {
@@ -1043,7 +1010,9 @@ const App: React.FC = () => {
         } catch (err: any) {
             console.error("Frame capture error:", err);
             setError(`Capture failed: ${err.message || 'Please try again after pausing or seeking.'}`);
-            setTimeout(() => setError(''), 4000);
+            setTimeout(() => setError(''), 6000);
+        } finally {
+            isCapturingRef.current = false;
         }
     };
 
@@ -1307,10 +1276,14 @@ const App: React.FC = () => {
                             src={videoSrc} videoRef={videoRef} isPlaying={isPlaying} currentTime={currentTime}
                             duration={duration} volume={volume} isMuted={isMuted} togglePlayPause={togglePlayPause}
                             handleSeek={handleSeek} handleVolumeChange={handleVolumeChange} toggleMute={toggleMute}
-                            onPlay={() => setIsPlaying(true)} 
+                            onPlay={() => {
+                                if (!isCapturingRef.current) setIsPlaying(true);
+                            }} 
                             onPause={() => {
-                                setIsPlaying(false);
-                                snapToNearestFrame();
+                                if (!isCapturingRef.current) {
+                                    setIsPlaying(false);
+                                    snapToNearestFrame();
+                                }
                             }}
                             onTimeUpdate={onTimeUpdate} onLoadedMetadata={onLoadedMetadata}
                             onEnded={() => setIsPlaying(false)} onSkipToEnd={handleSkipToEnd}
