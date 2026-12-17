@@ -471,14 +471,26 @@ async function drawVideoViaWebCodecsSoftware(
 const serverVideoIdCache = new WeakMap<Blob, string>();
 const serverFallbackPreferredSet = new WeakSet<Blob>();
 
-async function uploadBlobToServer(blob: Blob): Promise<string> {
-  const CHUNK_SIZE = 8 * 1024 * 1024; // 8MB chunks (safely under 32MB Cloud Run request cap)
+async function uploadBlobToServer(
+  blob: Blob,
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  const CHUNK_SIZE = 512 * 1024; // 512KB chunks (safely under strict 1MB+ reverse proxy body limits)
+  const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_SIZE));
   let videoId = '';
   let chunkIndex = 0;
 
   for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
     const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_SIZE));
-    const buf = await slice.arrayBuffer();
+    const pct = Math.min(99, Math.round(((chunkIndex + 1) / totalChunks) * 100));
+    if (onProgress && totalChunks > 1) {
+      onProgress(`กำลังส่งวิดีโอเข้าตัวสกัดเฟรมบนเซิร์ฟเวอร์ (${pct}%)...`);
+    }
+
+    const params = new URLSearchParams({ chunkIndex: String(chunkIndex) });
+    if (videoId) {
+      params.set('videoId', videoId);
+    }
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
@@ -488,15 +500,21 @@ async function uploadBlobToServer(blob: Blob): Promise<string> {
       headers['x-video-id'] = videoId;
     }
 
-    const res = await fetch('/api/video/upload-chunk', {
+    const res = await fetch(`/api/video/upload-chunk?${params.toString()}`, {
       method: 'POST',
       headers,
-      body: buf,
+      body: slice,
     });
 
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.message || `Video chunk upload failed (${res.status})`);
+      const text = await res.text().catch(() => '');
+      let parsedMsg = '';
+      try {
+        parsedMsg = JSON.parse(text)?.message || '';
+      } catch {
+        parsedMsg = text.slice(0, 120);
+      }
+      throw new Error(parsedMsg || `Upload chunk #${chunkIndex} failed (HTTP ${res.status})`);
     }
 
     const data = await res.json();
@@ -520,12 +538,17 @@ async function uploadBlobToServer(blob: Blob): Promise<string> {
  */
 async function captureViaServerFFmpeg(
   blob: Blob,
-  timestampSec: number
-): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  timestampSec: number,
+  onProgress?: (msg: string) => void
+): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> {
   try {
     let videoId = serverVideoIdCache.get(blob);
     if (!videoId) {
-      videoId = await uploadBlobToServer(blob);
+      videoId = await uploadBlobToServer(blob, onProgress);
+    }
+
+    if (onProgress) {
+      onProgress('กำลังสกัดภาพเฟรมความละเอียดเต็มจากเซิร์ฟเวอร์...');
     }
 
     let res = await fetch('/api/video/capture-frame', {
@@ -537,7 +560,7 @@ async function captureViaServerFFmpeg(
     // If server restarted or cache expired, re-upload once transparently
     if (res.status === 404) {
       serverVideoIdCache.delete(blob);
-      videoId = await uploadBlobToServer(blob);
+      videoId = await uploadBlobToServer(blob, onProgress);
       res = await fetch('/api/video/capture-frame', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -546,12 +569,19 @@ async function captureViaServerFFmpeg(
     }
 
     if (!res.ok) {
-      return null;
+      const text = await res.text().catch(() => '');
+      let msg = `HTTP ${res.status}`;
+      try {
+        msg = JSON.parse(text)?.message || msg;
+      } catch {
+        if (text) msg = `${msg}: ${text.slice(0, 100)}`;
+      }
+      return { error: msg };
     }
 
     const data = await res.json();
     if (!data.success || !data.imageBase64) {
-      return null;
+      return { error: data.message || 'Server returned empty image payload.' };
     }
 
     return {
@@ -559,9 +589,9 @@ async function captureViaServerFFmpeg(
       width: data.width,
       height: data.height,
     };
-  } catch (err) {
+  } catch (err: any) {
     console.warn('Server FFmpeg capture fallback failed:', err);
-    return null;
+    return { error: err?.message || String(err) };
   }
 }
 
@@ -572,7 +602,8 @@ export async function captureVideoFrameBulletproof(
   video: HTMLVideoElement,
   fps: number,
   explicitDuration?: number,
-  sourceBlob?: Blob | null
+  sourceBlob?: Blob | null,
+  onProgress?: (msg: string) => void
 ): Promise<FrameCaptureResult> {
   const isFirefox = detectFirefox();
   const videoDuration = explicitDuration || video.duration || 0;
@@ -643,20 +674,22 @@ export async function captureVideoFrameBulletproof(
   }
 
   const targetTimestamp = video.currentTime;
+  let serverFallbackError = '';
 
   // Fast-path: if previous capture on this same video already verified client readback is blocked, jump straight to cached server FFmpeg
   if (resolvedBlob && serverFallbackPreferredSet.has(resolvedBlob)) {
-    const ffmpegResult = await captureViaServerFFmpeg(resolvedBlob, targetTimestamp);
-    if (ffmpegResult) {
+    const ffmpegRes = await captureViaServerFFmpeg(resolvedBlob, targetTimestamp, onProgress);
+    if ('dataUrl' in ffmpegRes) {
       return {
-        dataUrl: ffmpegResult.dataUrl,
-        width: ffmpegResult.width || width,
-        height: ffmpegResult.height || height,
+        dataUrl: ffmpegRes.dataUrl,
+        width: ffmpegRes.width || width,
+        height: ffmpegRes.height || height,
         method: 'server-ffmpeg',
         isSolidBlack: false,
         isFirefox,
       };
     }
+    serverFallbackError = ffmpegRes.error;
   }
 
   // --- STAGE 2: ImageBitmap Extraction ---
@@ -754,19 +787,21 @@ export async function captureVideoFrameBulletproof(
     }
 
     // --- STAGE 6: Server-Side FFmpeg Frame Extraction Fallback ---
-    // Completely bypasses Firefox GPU surface readback & Canvas RFP limitations
-    const ffmpegResult = await captureViaServerFFmpeg(resolvedBlob, prevTime);
-    if (ffmpegResult) {
+    const ffmpegRes = await captureViaServerFFmpeg(resolvedBlob, prevTime, onProgress);
+    if ('dataUrl' in ffmpegRes) {
       serverFallbackPreferredSet.add(resolvedBlob);
       return {
-        dataUrl: ffmpegResult.dataUrl,
-        width: ffmpegResult.width || width,
-        height: ffmpegResult.height || height,
+        dataUrl: ffmpegRes.dataUrl,
+        width: ffmpegRes.width || width,
+        height: ffmpegRes.height || height,
         method: 'server-ffmpeg',
         isSolidBlack: false,
         isFirefox,
       };
     }
+    serverFallbackError = ffmpegRes.error;
+  } else {
+    serverFallbackError = 'Source video blob unavailable for server fallback (please re-select the .mp4 file).';
   }
 
   // Re-draw clean Canvas2D one last time so we never accidentally return a purple WebGL glitch
@@ -777,8 +812,8 @@ export async function captureVideoFrameBulletproof(
   if (check.allTransparent || (check.isUniformColor && !check.allBlack)) {
     throw new Error(
       isFirefox
-        ? 'Firefox blocked reading pixels from the video decoder (GPU hardware readback limitation). Try disabling "Use hardware acceleration when available" in Firefox Settings or use Chrome/Edge.'
-        : 'Video frame buffer could not be read cleanly. Please try again after seeking.'
+        ? `Firefox blocked client pixel readback and server fallback reported: ${serverFallbackError || 'unknown error'}`
+        : `Video frame buffer could not be read (${serverFallbackError || 'please try again after seeking'}).`
     );
   }
 

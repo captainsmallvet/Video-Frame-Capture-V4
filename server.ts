@@ -291,13 +291,16 @@ function cleanupOldTempVideos() {
 
 app.post(
   '/api/video/upload-chunk',
-  express.raw({ type: 'application/octet-stream', limit: '24mb' }),
+  express.raw({ type: '*/*', limit: '4mb' }),
   async (req: Request, res: Response) => {
     try {
       cleanupOldTempVideos();
 
-      const rawId = (req.headers['x-video-id'] as string || '').trim();
-      const chunkIndex = parseInt((req.headers['x-chunk-index'] as string) || '0', 10);
+      const rawId = ((req.query.videoId as string) || (req.headers['x-video-id'] as string) || '').trim();
+      const chunkIndex = parseInt(
+        ((req.query.chunkIndex as string) || (req.headers['x-chunk-index'] as string) || '0'),
+        10
+      );
       const chunkBuffer = req.body as Buffer;
 
       if (!Buffer.isBuffer(chunkBuffer) || chunkBuffer.length === 0) {

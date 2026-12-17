@@ -971,14 +971,21 @@ const App: React.FC = () => {
         isCapturingRef.current = true;
         
         try {
+            setError('');
             // 1. If currently playing, pause immediately to freeze exact frame buffer
             if (!video.paused) {
                 video.pause();
                 setIsPlaying(false);
             }
 
-            // 2. Run 5-stage pixel-verified capture pipeline (Canvas2D -> ImageBitmap -> WebGL -> Decoder Nudge -> WebCodecs Software MP4 Decode)
-            const captureResult = await captureVideoFrameBulletproof(video, fps, duration, videoFileRef.current);
+            // 2. Run 6-stage pixel-verified capture pipeline (Canvas2D -> ImageBitmap -> WebGL -> Decoder Nudge -> WebCodecs Software Decode -> Server FFmpeg Fallback)
+            const captureResult = await captureVideoFrameBulletproof(
+                video,
+                fps,
+                duration,
+                videoFileRef.current,
+                (msg) => setSuccessNotice(msg)
+            );
             setCurrentTime(video.currentTime);
 
             const originalNameWithoutExt = videoFileName.split('.').slice(0, -1).join('.') || videoFileName || 'video';
@@ -1012,8 +1019,9 @@ const App: React.FC = () => {
             }, 150);
         } catch (err: any) {
             console.error("Frame capture error:", err);
+            setSuccessNotice('');
             setError(`Capture failed: ${err.message || 'Please try again after pausing or seeking.'}`);
-            setTimeout(() => setError(''), 6000);
+            setTimeout(() => setError(''), 8000);
         } finally {
             isCapturingRef.current = false;
         }
