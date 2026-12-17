@@ -7,7 +7,8 @@
  * 3. WebGL GPU texture copy (strictly validated against solid-color corruption)
  * 4. Decoder Wake-up Nudge (muted micro play/pause + Canvas2D/ImageBitmap)
  * 5. WebCodecs Software MP4 Frame Decoder (mp4box + VideoDecoder prefer-software)
- * 6. Server-Side FFmpeg Frame Extraction Fallback (/api/video/upload-chunk + /api/video/capture-frame)
+ * 6. Client-Side WASM FFmpeg (WORKERFS zero-copy in-browser decoding — works on Vercel & mobile Firefox with no server)
+ * 7. Server-Side FFmpeg Frame Extraction Fallback (/api/video/upload-chunk + /api/video/capture-frame)
  */
 
 import { createFile, DataStream, Endianness, MP4BoxBuffer, type Sample } from 'mp4box';
@@ -16,7 +17,14 @@ export interface FrameCaptureResult {
   dataUrl: string;
   width: number;
   height: number;
-  method: 'canvas2d' | 'imagebitmap' | 'webgl' | 'nudged-canvas2d' | 'webcodecs-software' | 'server-ffmpeg';
+  method:
+    | 'canvas2d'
+    | 'imagebitmap'
+    | 'webgl'
+    | 'nudged-canvas2d'
+    | 'webcodecs-software'
+    | 'wasm-ffmpeg'
+    | 'server-ffmpeg';
   isSolidBlack: boolean;
   isFirefox: boolean;
 }
@@ -468,8 +476,188 @@ async function drawVideoViaWebCodecsSoftware(
   }
 }
 
+const wasmFallbackPreferredSet = new WeakSet<Blob>();
 const serverVideoIdCache = new WeakMap<Blob, string>();
 const serverFallbackPreferredSet = new WeakSet<Blob>();
+let serverBackendUnavailable = false;
+
+let wasmFfmpegInstance: any = null;
+let wasmFfmpegLoadPromise: Promise<any> | null = null;
+let wasmMountedBlob: Blob | null = null;
+let wasmInputPath: string | null = null;
+let wasmIsWorkerFs = false;
+let wasmMutex: Promise<void> = Promise.resolve();
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read PNG data URL.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function parsePngDimensions(bytes: Uint8Array): { width: number; height: number } {
+  if (bytes.length < 24) return { width: 0, height: 0 };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    width: view.getUint32(16, false),
+    height: view.getUint32(20, false),
+  };
+}
+
+async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<any> {
+  if (wasmFfmpegInstance?.loaded) {
+    return wasmFfmpegInstance;
+  }
+  if (wasmFfmpegLoadPromise) {
+    return wasmFfmpegLoadPromise;
+  }
+
+  wasmFfmpegLoadPromise = (async () => {
+    const { FFmpeg } = await import('@ffmpeg/ffmpeg');
+    const { toBlobURL } = await import('@ffmpeg/util');
+
+    const ffmpeg = new FFmpeg();
+    const coreMirrors = [
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
+      'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm',
+    ];
+
+    let lastErr: unknown = null;
+    for (const baseURL of coreMirrors) {
+      try {
+        if (onProgress) {
+          onProgress('กำลังโหลดตัวถอดรหัส FFmpeg ในเบราว์เซอร์ (โหลดครั้งแรก ~30MB)...');
+        }
+        const coreURL = await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript');
+        const wasmURL = await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm');
+        await ffmpeg.load({ coreURL, wasmURL });
+        wasmFfmpegInstance = ffmpeg;
+        return ffmpeg;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`FFmpeg WASM core mirror failed (${baseURL}):`, err);
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error('Failed to load FFmpeg WASM core.');
+  })();
+
+  try {
+    return await wasmFfmpegLoadPromise;
+  } catch (err) {
+    wasmFfmpegLoadPromise = null;
+    throw err;
+  }
+}
+
+/**
+ * Stage 6: Pure Client-Side WASM FFmpeg Frame Extraction.
+ * Runs 100% inside a Web Worker on the user's device (zero server upload, works on Vercel static hosting & HarmonyOS/Android Firefox).
+ * Uses WORKERFS zero-copy blob mounting (falling back to MEMFS for <150MB files if needed).
+ */
+async function captureViaClientWasmFFmpeg(
+  blob: Blob,
+  timestampSec: number,
+  onProgress?: (msg: string) => void
+): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> {
+  const runTask = async (): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> => {
+    try {
+      const { FFFSType } = await import('@ffmpeg/ffmpeg');
+      const ffmpeg = await getLoadedWasmFFmpeg(onProgress);
+
+      if (wasmMountedBlob !== blob || !wasmInputPath) {
+        if (wasmIsWorkerFs) {
+          await ffmpeg.unmount('/input').catch(() => {});
+          wasmIsWorkerFs = false;
+        }
+        await ffmpeg.deleteFile('/mem_input.mp4').catch(() => {});
+
+        let mounted = false;
+        try {
+          await ffmpeg.createDir('/input').catch(() => {});
+          await ffmpeg.mount(
+            FFFSType.WORKERFS,
+            { blobs: [{ name: 'input.mp4', data: blob }] },
+            '/input'
+          );
+          wasmInputPath = '/input/input.mp4';
+          wasmIsWorkerFs = true;
+          mounted = true;
+        } catch (mountErr) {
+          console.warn('WORKERFS mount failed, checking MEMFS fallback:', mountErr);
+        }
+
+        if (!mounted) {
+          if (blob.size > 150 * 1024 * 1024) {
+            throw new Error('Video exceeds 150MB in-memory browser fallback limit when WORKERFS is unavailable.');
+          }
+          if (onProgress) {
+            onProgress('กำลังเตรียมข้อมูลวิดีโอเข้าหน่วยความจำเบราว์เซอร์...');
+          }
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          await ffmpeg.writeFile('/mem_input.mp4', bytes);
+          wasmInputPath = '/mem_input.mp4';
+          wasmIsWorkerFs = false;
+        }
+
+        wasmMountedBlob = blob;
+      }
+
+      if (onProgress) {
+        onProgress('กำลังสกัดภาพเฟรมความละเอียดเต็มด้วย FFmpeg ในเบราว์เซอร์...');
+      }
+
+      const outPath = '/out_frame.png';
+      const extractAt = async (sec: number): Promise<Uint8Array | null> => {
+        await ffmpeg.deleteFile(outPath).catch(() => {});
+        const exitCode = await ffmpeg.exec([
+          '-v', 'error',
+          '-ss', Math.max(0, sec).toFixed(6),
+          '-i', wasmInputPath!,
+          '-frames:v', '1',
+          '-f', 'image2',
+          '-vcodec', 'png',
+          '-y',
+          outPath,
+        ]);
+        if (exitCode !== 0) return null;
+        try {
+          const fileData = await ffmpeg.readFile(outPath);
+          return fileData instanceof Uint8Array ? fileData : null;
+        } catch {
+          return null;
+        }
+      };
+
+      let pngBytes = await extractAt(timestampSec);
+      if (!pngBytes || pngBytes.length < 24) {
+        pngBytes = await extractAt(Math.max(0, timestampSec - 0.1));
+      }
+
+      await ffmpeg.deleteFile(outPath).catch(() => {});
+
+      if (!pngBytes || pngBytes.length < 24) {
+        return { error: 'In-browser FFmpeg could not decode a PNG frame at this timestamp.' };
+      }
+
+      const { width, height } = parsePngDimensions(pngBytes);
+      const pngBlob = new Blob([new Uint8Array(pngBytes)], { type: 'image/png' });
+      const dataUrl = await blobToDataUrl(pngBlob);
+
+      return { dataUrl, width, height };
+    } catch (err: any) {
+      console.warn('Client WASM FFmpeg capture failed:', err);
+      return { error: err?.message || String(err) };
+    }
+  };
+
+  const taskPromise = wasmMutex.then(runTask, runTask);
+  wasmMutex = taskPromise.then(() => undefined, () => undefined);
+  return taskPromise;
+}
 
 async function uploadBlobToServer(
   blob: Blob,
@@ -507,6 +695,10 @@ async function uploadBlobToServer(
     });
 
     if (!res.ok) {
+      if (res.status === 404) {
+        serverBackendUnavailable = true;
+        throw new Error('BACKEND_NOT_FOUND');
+      }
       const text = await res.text().catch(() => '');
       let parsedMsg = '';
       try {
@@ -533,14 +725,17 @@ async function uploadBlobToServer(
 }
 
 /**
- * Stage 6: Server-Side FFmpeg Frame Extraction.
- * Guarantees 100% crisp native PNG capture even when Firefox blocks ALL client canvas/WebGL/WebCodecs readbacks.
+ * Stage 7: Server-Side FFmpeg Frame Extraction (available when running with Express backend).
  */
 async function captureViaServerFFmpeg(
   blob: Blob,
   timestampSec: number,
   onProgress?: (msg: string) => void
 ): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> {
+  if (serverBackendUnavailable) {
+    return { error: 'BACKEND_NOT_FOUND' };
+  }
+
   try {
     let videoId = serverVideoIdCache.get(blob);
     if (!videoId) {
@@ -559,6 +754,18 @@ async function captureViaServerFFmpeg(
 
     // If server restarted or cache expired, re-upload once transparently
     if (res.status === 404) {
+      const text = await res.text().catch(() => '');
+      let parsedError = '';
+      try {
+        parsedError = JSON.parse(text)?.error || '';
+      } catch {
+        parsedError = '';
+      }
+      // Genuine expired session returns VIDEO_NOT_FOUND; static host returns generic 404
+      if (parsedError !== 'VIDEO_NOT_FOUND') {
+        serverBackendUnavailable = true;
+        return { error: 'BACKEND_NOT_FOUND' };
+      }
       serverVideoIdCache.delete(blob);
       videoId = await uploadBlobToServer(blob, onProgress);
       res = await fetch('/api/video/capture-frame', {
@@ -663,7 +870,7 @@ export async function captureVideoFrameBulletproof(
     };
   }
 
-  // Resolve underlying Blob early so we can check fast-path cache
+  // Resolve underlying Blob early so we can check fast-path caches
   let resolvedBlob: Blob | null = sourceBlob ?? null;
   if (!resolvedBlob && video.currentSrc) {
     try {
@@ -674,10 +881,27 @@ export async function captureVideoFrameBulletproof(
   }
 
   const targetTimestamp = video.currentTime;
+  let wasmFallbackError = '';
   let serverFallbackError = '';
 
-  // Fast-path: if previous capture on this same video already verified client readback is blocked, jump straight to cached server FFmpeg
-  if (resolvedBlob && serverFallbackPreferredSet.has(resolvedBlob)) {
+  // Fast-path A: Client-side WASM FFmpeg already succeeded for this video
+  if (resolvedBlob && wasmFallbackPreferredSet.has(resolvedBlob)) {
+    const wasmRes = await captureViaClientWasmFFmpeg(resolvedBlob, targetTimestamp, onProgress);
+    if ('dataUrl' in wasmRes) {
+      return {
+        dataUrl: wasmRes.dataUrl,
+        width: wasmRes.width || width,
+        height: wasmRes.height || height,
+        method: 'wasm-ffmpeg',
+        isSolidBlack: false,
+        isFirefox,
+      };
+    }
+    wasmFallbackError = wasmRes.error;
+  }
+
+  // Fast-path B: Server FFmpeg already succeeded for this video
+  if (resolvedBlob && serverFallbackPreferredSet.has(resolvedBlob) && !serverBackendUnavailable) {
     const ffmpegRes = await captureViaServerFFmpeg(resolvedBlob, targetTimestamp, onProgress);
     if ('dataUrl' in ffmpegRes) {
       return {
@@ -786,22 +1010,39 @@ export async function captureVideoFrameBulletproof(
       }
     }
 
-    // --- STAGE 6: Server-Side FFmpeg Frame Extraction Fallback ---
-    const ffmpegRes = await captureViaServerFFmpeg(resolvedBlob, prevTime, onProgress);
-    if ('dataUrl' in ffmpegRes) {
-      serverFallbackPreferredSet.add(resolvedBlob);
+    // --- STAGE 6: Client-Side WASM FFmpeg (Zero-Server, Works on Vercel & HarmonyOS Firefox) ---
+    const wasmRes = await captureViaClientWasmFFmpeg(resolvedBlob, prevTime, onProgress);
+    if ('dataUrl' in wasmRes) {
+      wasmFallbackPreferredSet.add(resolvedBlob);
       return {
-        dataUrl: ffmpegRes.dataUrl,
-        width: ffmpegRes.width || width,
-        height: ffmpegRes.height || height,
-        method: 'server-ffmpeg',
+        dataUrl: wasmRes.dataUrl,
+        width: wasmRes.width || width,
+        height: wasmRes.height || height,
+        method: 'wasm-ffmpeg',
         isSolidBlack: false,
         isFirefox,
       };
     }
-    serverFallbackError = ffmpegRes.error;
+    wasmFallbackError = wasmRes.error;
+
+    // --- STAGE 7: Server-Side FFmpeg Frame Extraction Fallback (when Express backend is available) ---
+    if (!serverBackendUnavailable) {
+      const ffmpegRes = await captureViaServerFFmpeg(resolvedBlob, prevTime, onProgress);
+      if ('dataUrl' in ffmpegRes) {
+        serverFallbackPreferredSet.add(resolvedBlob);
+        return {
+          dataUrl: ffmpegRes.dataUrl,
+          width: ffmpegRes.width || width,
+          height: ffmpegRes.height || height,
+          method: 'server-ffmpeg',
+          isSolidBlack: false,
+          isFirefox,
+        };
+      }
+      serverFallbackError = ffmpegRes.error;
+    }
   } else {
-    serverFallbackError = 'Source video blob unavailable for server fallback (please re-select the .mp4 file).';
+    wasmFallbackError = 'Source video blob unavailable (please re-select the .mp4 file).';
   }
 
   // Re-draw clean Canvas2D one last time so we never accidentally return a purple WebGL glitch
@@ -810,10 +1051,15 @@ export async function captureVideoFrameBulletproof(
   check = inspectCanvasPixels(ctx, width, height);
 
   if (check.allTransparent || (check.isUniformColor && !check.allBlack)) {
+    const diag =
+      serverFallbackError && serverFallbackError !== 'BACKEND_NOT_FOUND'
+        ? `WASM FFmpeg: ${wasmFallbackError || 'failed'} | Server FFmpeg: ${serverFallbackError}`
+        : `In-browser FFmpeg decoder failed: ${wasmFallbackError || 'unknown error'}`;
+
     throw new Error(
       isFirefox
-        ? `Firefox blocked client pixel readback and server fallback reported: ${serverFallbackError || 'unknown error'}`
-        : `Video frame buffer could not be read (${serverFallbackError || 'please try again after seeking'}).`
+        ? `Firefox blocked client pixel readback and fallback could not decode frame (${diag})`
+        : `Video frame buffer could not be read (${diag}).`
     );
   }
 
