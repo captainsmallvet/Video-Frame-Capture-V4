@@ -7,6 +7,7 @@
  * 3. WebGL GPU texture copy (strictly validated against solid-color corruption)
  * 4. Decoder Wake-up Nudge (muted micro play/pause + Canvas2D/ImageBitmap)
  * 5. WebCodecs Software MP4 Frame Decoder (mp4box + VideoDecoder prefer-software)
+ * 6. Server-Side FFmpeg Frame Extraction Fallback (/api/video/upload-chunk + /api/video/capture-frame)
  */
 
 import { createFile, DataStream, Endianness, MP4BoxBuffer, type Sample } from 'mp4box';
@@ -15,7 +16,7 @@ export interface FrameCaptureResult {
   dataUrl: string;
   width: number;
   height: number;
-  method: 'canvas2d' | 'imagebitmap' | 'webgl' | 'nudged-canvas2d' | 'webcodecs-software';
+  method: 'canvas2d' | 'imagebitmap' | 'webgl' | 'nudged-canvas2d' | 'webcodecs-software' | 'server-ffmpeg';
   isSolidBlack: boolean;
   isFirefox: boolean;
 }
@@ -467,6 +468,103 @@ async function drawVideoViaWebCodecsSoftware(
   }
 }
 
+const serverVideoIdCache = new WeakMap<Blob, string>();
+const serverFallbackPreferredSet = new WeakSet<Blob>();
+
+async function uploadBlobToServer(blob: Blob): Promise<string> {
+  const CHUNK_SIZE = 8 * 1024 * 1024; // 8MB chunks (safely under 32MB Cloud Run request cap)
+  let videoId = '';
+  let chunkIndex = 0;
+
+  for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
+    const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_SIZE));
+    const buf = await slice.arrayBuffer();
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'x-chunk-index': String(chunkIndex),
+    };
+    if (videoId) {
+      headers['x-video-id'] = videoId;
+    }
+
+    const res = await fetch('/api/video/upload-chunk', {
+      method: 'POST',
+      headers,
+      body: buf,
+    });
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.message || `Video chunk upload failed (${res.status})`);
+    }
+
+    const data = await res.json();
+    if (!videoId && data.videoId) {
+      videoId = data.videoId;
+    }
+    chunkIndex++;
+  }
+
+  if (!videoId) {
+    throw new Error('Failed to obtain server video session ID.');
+  }
+
+  serverVideoIdCache.set(blob, videoId);
+  return videoId;
+}
+
+/**
+ * Stage 6: Server-Side FFmpeg Frame Extraction.
+ * Guarantees 100% crisp native PNG capture even when Firefox blocks ALL client canvas/WebGL/WebCodecs readbacks.
+ */
+async function captureViaServerFFmpeg(
+  blob: Blob,
+  timestampSec: number
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  try {
+    let videoId = serverVideoIdCache.get(blob);
+    if (!videoId) {
+      videoId = await uploadBlobToServer(blob);
+    }
+
+    let res = await fetch('/api/video/capture-frame', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoId, timestamp: timestampSec }),
+    });
+
+    // If server restarted or cache expired, re-upload once transparently
+    if (res.status === 404) {
+      serverVideoIdCache.delete(blob);
+      videoId = await uploadBlobToServer(blob);
+      res = await fetch('/api/video/capture-frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId, timestamp: timestampSec }),
+      });
+    }
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = await res.json();
+    if (!data.success || !data.imageBase64) {
+      return null;
+    }
+
+    return {
+      dataUrl: `data:${data.mimeType || 'image/png'};base64,${data.imageBase64}`,
+      width: data.width,
+      height: data.height,
+    };
+  } catch (err) {
+    console.warn('Server FFmpeg capture fallback failed:', err);
+    return null;
+  }
+}
+
 /**
  * Executes a multi-stage capture pipeline to extract a sharp, non-blank, non-corrupted frame.
  */
@@ -532,6 +630,33 @@ export async function captureVideoFrameBulletproof(
       isSolidBlack: false,
       isFirefox,
     };
+  }
+
+  // Resolve underlying Blob early so we can check fast-path cache
+  let resolvedBlob: Blob | null = sourceBlob ?? null;
+  if (!resolvedBlob && video.currentSrc) {
+    try {
+      resolvedBlob = await fetch(video.currentSrc).then((r) => r.blob());
+    } catch {
+      resolvedBlob = null;
+    }
+  }
+
+  const targetTimestamp = video.currentTime;
+
+  // Fast-path: if previous capture on this same video already verified client readback is blocked, jump straight to cached server FFmpeg
+  if (resolvedBlob && serverFallbackPreferredSet.has(resolvedBlob)) {
+    const ffmpegResult = await captureViaServerFFmpeg(resolvedBlob, targetTimestamp);
+    if (ffmpegResult) {
+      return {
+        dataUrl: ffmpegResult.dataUrl,
+        width: ffmpegResult.width || width,
+        height: ffmpegResult.height || height,
+        method: 'server-ffmpeg',
+        isSolidBlack: false,
+        isFirefox,
+      };
+    }
   }
 
   // --- STAGE 2: ImageBitmap Extraction ---
@@ -606,16 +731,6 @@ export async function captureVideoFrameBulletproof(
   }
 
   // --- STAGE 5: Pure Software MP4 Decode via mp4box + WebCodecs VideoDecoder ---
-  // Bypasses Firefox GPU hardware-surface black/purple readback issues completely
-  let resolvedBlob: Blob | null = sourceBlob ?? null;
-  if (!resolvedBlob && video.currentSrc) {
-    try {
-      resolvedBlob = await fetch(video.currentSrc).then((r) => r.blob());
-    } catch {
-      resolvedBlob = null;
-    }
-  }
-
   if (resolvedBlob) {
     const webcodecsOk = await drawVideoViaWebCodecsSoftware(
       resolvedBlob,
@@ -626,16 +741,31 @@ export async function captureVideoFrameBulletproof(
     );
     if (webcodecsOk) {
       check = inspectCanvasPixels(ctx, width, height);
-      if (!check.allTransparent) {
+      if (!check.allTransparent && !check.isUniformColor) {
         return {
           dataUrl: canvas.toDataURL('image/png'),
           width,
           height,
           method: 'webcodecs-software',
-          isSolidBlack: check.allBlack,
+          isSolidBlack: false,
           isFirefox,
         };
       }
+    }
+
+    // --- STAGE 6: Server-Side FFmpeg Frame Extraction Fallback ---
+    // Completely bypasses Firefox GPU surface readback & Canvas RFP limitations
+    const ffmpegResult = await captureViaServerFFmpeg(resolvedBlob, prevTime);
+    if (ffmpegResult) {
+      serverFallbackPreferredSet.add(resolvedBlob);
+      return {
+        dataUrl: ffmpegResult.dataUrl,
+        width: ffmpegResult.width || width,
+        height: ffmpegResult.height || height,
+        method: 'server-ffmpeg',
+        isSolidBlack: false,
+        isFirefox,
+      };
     }
   }
 

@@ -1,9 +1,16 @@
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import path from 'path';
+import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Modality } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -254,6 +261,139 @@ app.post('/api/ai/image', async (req: Request, res: Response) => {
     latencyMs: Date.now() - startTime,
     keySource
   });
+});
+
+// --- SERVER-SIDE FFMPEG FRAME CAPTURE FALLBACK (Bypasses Browser GPU/RFP Restrictions) ---
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB safety cap
+
+function getTempVideoPath(videoId: string): string {
+  return path.join(os.tmpdir(), `vfc_${videoId}.mp4`);
+}
+
+function cleanupOldTempVideos() {
+  try {
+    const tmpDir = os.tmpdir();
+    const now = Date.now();
+    for (const file of fs.readdirSync(tmpDir)) {
+      if (file.startsWith('vfc_') && file.endsWith('.mp4')) {
+        const fullPath = path.join(tmpDir, file);
+        const stat = fs.statSync(fullPath);
+        if (now - stat.mtimeMs > 60 * 60 * 1000) {
+          fs.unlinkSync(fullPath);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+app.post(
+  '/api/video/upload-chunk',
+  express.raw({ type: 'application/octet-stream', limit: '24mb' }),
+  async (req: Request, res: Response) => {
+    try {
+      cleanupOldTempVideos();
+
+      const rawId = (req.headers['x-video-id'] as string || '').trim();
+      const chunkIndex = parseInt((req.headers['x-chunk-index'] as string) || '0', 10);
+      const chunkBuffer = req.body as Buffer;
+
+      if (!Buffer.isBuffer(chunkBuffer) || chunkBuffer.length === 0) {
+        return res.status(400).json({ success: false, message: 'Empty video chunk received.' });
+      }
+
+      let videoId = rawId;
+      if (chunkIndex === 0 && !videoId) {
+        videoId = crypto.randomUUID();
+      } else if (!UUID_REGEX.test(videoId)) {
+        return res.status(400).json({ success: false, message: 'Invalid video ID format.' });
+      }
+
+      const filePath = getTempVideoPath(videoId);
+      if (chunkIndex === 0) {
+        await fs.promises.writeFile(filePath, chunkBuffer);
+      } else {
+        const existingStat = await fs.promises.stat(filePath).catch(() => null);
+        if (!existingStat) {
+          return res.status(404).json({ success: false, message: 'Upload session expired. Please retry.' });
+        }
+        if (existingStat.size + chunkBuffer.length > MAX_VIDEO_BYTES) {
+          return res.status(413).json({ success: false, message: 'Video exceeds 500MB server fallback limit.' });
+        }
+        await fs.promises.appendFile(filePath, chunkBuffer);
+      }
+
+      return res.json({ success: true, videoId, chunkIndex });
+    } catch (err: any) {
+      console.error('[Video Chunk Upload Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Failed to upload video chunk.' });
+    }
+  }
+);
+
+app.post('/api/video/capture-frame', async (req: Request, res: Response) => {
+  try {
+    const { videoId, timestamp } = req.body || {};
+
+    if (typeof videoId !== 'string' || !UUID_REGEX.test(videoId)) {
+      return res.status(400).json({ success: false, message: 'Invalid videoId.' });
+    }
+
+    const safeTime = typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp >= 0
+      ? timestamp
+      : 0;
+
+    const filePath = getTempVideoPath(videoId);
+    const exists = await fs.promises.stat(filePath).catch(() => null);
+    if (!exists) {
+      return res.status(404).json({ success: false, error: 'VIDEO_NOT_FOUND', message: 'Cached video expired on server.' });
+    }
+
+    const extractPngAt = async (timeSec: number): Promise<Buffer> => {
+      const { stdout } = await execFileAsync(
+        'ffmpeg',
+        [
+          '-v', 'error',
+          '-ss', timeSec.toFixed(6),
+          '-i', filePath,
+          '-frames:v', '1',
+          '-f', 'image2pipe',
+          '-vcodec', 'png',
+          '-'
+        ],
+        { encoding: 'buffer', maxBuffer: 50 * 1024 * 1024 }
+      );
+      return stdout as unknown as Buffer;
+    };
+
+    let pngBuffer = await extractPngAt(safeTime);
+
+    // If timestamp was right at EOF and ffmpeg yielded empty output, nudge 0.1s back
+    if (!pngBuffer || pngBuffer.length < 24) {
+      pngBuffer = await extractPngAt(Math.max(0, safeTime - 0.1));
+    }
+
+    if (!pngBuffer || pngBuffer.length < 24) {
+      return res.status(422).json({ success: false, message: 'FFmpeg could not extract a frame at this timestamp.' });
+    }
+
+    // Parse exact dimensions from PNG IHDR chunk (bytes 16..23)
+    const width = pngBuffer.readUInt32BE(16);
+    const height = pngBuffer.readUInt32BE(20);
+
+    return res.json({
+      success: true,
+      imageBase64: pngBuffer.toString('base64'),
+      mimeType: 'image/png',
+      width,
+      height,
+    });
+  } catch (err: any) {
+    console.error('[FFmpeg Frame Capture Error]:', err);
+    return res.status(500).json({ success: false, message: err.message || 'FFmpeg frame extraction failed.' });
+  }
 });
 
 async function startServer() {
