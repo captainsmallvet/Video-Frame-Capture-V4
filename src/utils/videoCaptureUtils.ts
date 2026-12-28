@@ -582,6 +582,11 @@ function createClassicUmdWasmClient(baseURL: string, timeoutMs = 45000): Promise
           }));
           ffmpeg = await factory({
             mainScriptUrlOrBlob: data.coreURL + '#' + locatePayload,
+            locateFile: (path, prefix) => {
+              if (path.endsWith('.wasm')) return data.wasmURL;
+              if (path.endsWith('.worker.js')) return data.wasmURL.replace(/\.wasm$/i, '.worker.js');
+              return prefix + path;
+            },
           });
           self.postMessage({ id, ok: true, result: true });
           return;
@@ -733,6 +738,24 @@ function parsePngDimensions(bytes: Uint8Array): { width: number; height: number 
   };
 }
 
+function supportsWasmSimd(): boolean {
+  try {
+    if (typeof WebAssembly === 'undefined' || typeof WebAssembly.validate !== 'function') {
+      return false;
+    }
+    // Minimal valid WASM module using v128 (0x7b) + i8x16.splat + i8x16.abs
+    return WebAssembly.validate(
+      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isWasmValidationError(message: string): boolean {
+  return /compileerror|wasm validation|bad type|v128|simd/i.test(message);
+}
+
 async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<WasmFfmpegClient> {
   if (wasmFfmpegInstance?.loaded) {
     return wasmFfmpegInstance;
@@ -742,38 +765,71 @@ async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<
   }
 
   wasmFfmpegLoadPromise = (async () => {
-    const umdMirrors = [
+    const simdUmdMirrors = [
       'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd',
       'https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd',
       'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd',
-      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd',
+    ];
+    // @ffmpeg/core@0.12.0 is compiled WITHOUT +simd128 (zero v128 locals/types),
+    // making it compatible with Firefox builds/tablets that reject SIMD binaries.
+    const nonSimdUmdMirrors = [
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.0/dist/umd',
+      'https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.0/dist/umd',
+      'https://unpkg.com/@ffmpeg/core@0.12.0/dist/umd',
     ];
     const esmMirrors = [
       'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
       'https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
       'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
-      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm',
     ];
 
     const attemptErrors: string[] = [];
+    let simdUnsupported = !supportsWasmSimd();
 
-    // Pass 1: Classic Blob Worker + UMD direct HTTPS (best Firefox/HarmonyOS/tablet compatibility + streaming WASM)
-    for (const baseURL of umdMirrors) {
+    // Pass 1A: SIMD UMD (only when browser passes WebAssembly SIMD validation)
+    if (!simdUnsupported) {
+      for (const baseURL of simdUmdMirrors) {
+        try {
+          if (onProgress) {
+            onProgress('กำลังโหลดตัวถอดรหัส FFmpeg ในเบราว์เซอร์ (โหลดครั้งแรก ~32MB)...');
+          }
+          const client = await createClassicUmdWasmClient(baseURL, 45000);
+          wasmFfmpegInstance = client;
+          return client;
+        } catch (err) {
+          const msg = describeError(err);
+          attemptErrors.push(`UMD-SIMD(${new URL(baseURL).host}): ${msg}`);
+          console.warn(`Classic UMD SIMD FFmpeg mirror failed (${baseURL}):`, err);
+          if (isWasmValidationError(msg)) {
+            simdUnsupported = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Pass 1B: Non-SIMD UMD (@ffmpeg/core@0.12.0 — compatible with Firefox HarmonyOS / no-SIMD CPUs)
+    for (const baseURL of nonSimdUmdMirrors) {
       try {
         if (onProgress) {
-          onProgress('กำลังโหลดตัวถอดรหัส FFmpeg ในเบราว์เซอร์ (โหลดครั้งแรก ~30MB)...');
+          onProgress('กำลังโหลดตัวถอดรหัส FFmpeg รุ่นรองรับอุปกรณ์ (Non-SIMD ~35MB)...');
         }
-        const client = await createClassicUmdWasmClient(baseURL, 45000);
+        const client = await createClassicUmdWasmClient(baseURL, 60000);
         wasmFfmpegInstance = client;
         return client;
       } catch (err) {
         const msg = describeError(err);
-        attemptErrors.push(`UMD(${new URL(baseURL).host}): ${msg}`);
-        console.warn(`Classic UMD FFmpeg mirror failed (${baseURL}):`, err);
+        attemptErrors.push(`UMD-0.12.0(${new URL(baseURL).host}): ${msg}`);
+        console.warn(`Classic UMD non-SIMD FFmpeg mirror failed (${baseURL}):`, err);
       }
     }
 
-    // Pass 2: @ffmpeg/ffmpeg Module Worker + Direct HTTPS ESM
+    if (simdUnsupported) {
+      const summary = Array.from(new Set(attemptErrors)).slice(0, 3).join(' | ');
+      throw new Error(summary || 'Failed to load non-SIMD FFmpeg WASM core.');
+    }
+
+    // Pass 2: @ffmpeg/ffmpeg Module Worker + Direct HTTPS ESM (only when SIMD is supported)
     const { FFmpeg } = await import('@ffmpeg/ffmpeg');
     for (const baseURL of esmMirrors) {
       const ffmpeg = new FFmpeg();
