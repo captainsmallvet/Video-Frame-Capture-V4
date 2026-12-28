@@ -481,12 +481,239 @@ const serverVideoIdCache = new WeakMap<Blob, string>();
 const serverFallbackPreferredSet = new WeakSet<Blob>();
 let serverBackendUnavailable = false;
 
-let wasmFfmpegInstance: any = null;
-let wasmFfmpegLoadPromise: Promise<any> | null = null;
+interface WasmFfmpegClient {
+  loaded: boolean;
+  mount: (fsType: string, options: { blobs?: { name: string; data: Blob }[]; files?: File[] }, mountPoint: string) => Promise<boolean>;
+  unmount: (mountPoint: string) => Promise<boolean>;
+  createDir: (path: string) => Promise<boolean>;
+  writeFile: (path: string, data: Uint8Array) => Promise<boolean>;
+  deleteFile: (path: string) => Promise<boolean>;
+  exec: (args: string[]) => Promise<number>;
+  readFile: (path: string) => Promise<Uint8Array | string>;
+  terminate: () => void;
+}
+
+let wasmFfmpegInstance: WasmFfmpegClient | null = null;
+let wasmFfmpegLoadPromise: Promise<WasmFfmpegClient> | null = null;
 let wasmMountedBlob: Blob | null = null;
 let wasmInputPath: string | null = null;
 let wasmIsWorkerFs = false;
 let wasmMutex: Promise<void> = Promise.resolve();
+
+function describeError(err: unknown): string {
+  if (!err) return 'unknown error';
+  if (typeof err === 'string') return err.slice(0, 200);
+  if (err instanceof Error) return (err.message || err.name || 'Error').slice(0, 200);
+  if (typeof err === 'object') {
+    const anyErr = err as Record<string, unknown>;
+    if (typeof anyErr.message === 'string' && anyErr.message) {
+      return anyErr.message.slice(0, 200);
+    }
+    if (typeof anyErr.type === 'string' && anyErr.type) {
+      return `Event(${anyErr.type})`;
+    }
+  }
+  try {
+    return String(err).slice(0, 200);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchValidatedBlobUrl(url: string, mimeType: string, timeoutMs = 45000): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal, credentials: 'omit' });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url.split('/').pop()}`);
+    }
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength < 100) {
+      throw new Error(`Empty response fetching ${url.split('/').pop()}`);
+    }
+    return URL.createObjectURL(new Blob([buf], { type: mimeType }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Creates a self-contained classic Web Worker running @ffmpeg/core UMD via importScripts().
+ * Avoids Firefox mobile/HarmonyOS module-worker dynamic import() bugs and Vite worker asset path mismatches.
+ */
+function createClassicUmdWasmClient(baseURL: string, timeoutMs = 45000): Promise<WasmFfmpegClient> {
+  const coreURL = `${baseURL}/ffmpeg-core.js`;
+  const wasmURL = `${baseURL}/ffmpeg-core.wasm`;
+
+  const workerSource = `
+    let ffmpeg = null;
+    self.onmessage = async (ev) => {
+      const { id, type, data } = ev.data || {};
+      const trans = [];
+      try {
+        if (type === 'LOAD') {
+          importScripts(data.coreURL);
+          const factory = self.createFFmpegCore;
+          if (typeof factory !== 'function') {
+            throw new Error('createFFmpegCore not found after importScripts');
+          }
+          const locatePayload = btoa(JSON.stringify({
+            wasmURL: data.wasmURL,
+            workerURL: data.wasmURL.replace(/\\.wasm$/i, '.worker.js'),
+          }));
+          ffmpeg = await factory({
+            mainScriptUrlOrBlob: data.coreURL + '#' + locatePayload,
+          });
+          self.postMessage({ id, ok: true, result: true });
+          return;
+        }
+        if (!ffmpeg) {
+          throw new Error('FFmpeg core not loaded');
+        }
+        let result;
+        if (type === 'EXEC') {
+          ffmpeg.setTimeout(-1);
+          ffmpeg.exec(...data.args);
+          result = ffmpeg.ret;
+          ffmpeg.reset();
+        } else if (type === 'WRITE_FILE') {
+          ffmpeg.FS.writeFile(data.path, data.bytes);
+          result = true;
+        } else if (type === 'READ_FILE') {
+          const raw = ffmpeg.FS.readFile(data.path);
+          if (raw instanceof Uint8Array) {
+            const copy = new Uint8Array(raw.byteLength);
+            copy.set(raw);
+            result = copy;
+            trans.push(copy.buffer);
+          } else {
+            result = raw;
+          }
+        } else if (type === 'DELETE_FILE') {
+          ffmpeg.FS.unlink(data.path);
+          result = true;
+        } else if (type === 'CREATE_DIR') {
+          ffmpeg.FS.mkdir(data.path);
+          result = true;
+        } else if (type === 'MOUNT') {
+          const fsImpl = ffmpeg.FS.filesystems[data.fsType];
+          if (!fsImpl) {
+            throw new Error('Filesystem unavailable: ' + data.fsType);
+          }
+          ffmpeg.FS.mount(fsImpl, data.options, data.mountPoint);
+          result = true;
+        } else if (type === 'UNMOUNT') {
+          ffmpeg.FS.unmount(data.mountPoint);
+          result = true;
+        } else {
+          throw new Error('Unknown command: ' + type);
+        }
+        self.postMessage({ id, ok: true, result }, trans);
+      } catch (err) {
+        self.postMessage({
+          id,
+          ok: false,
+          error: (err && err.message) ? err.message : String(err),
+        });
+      }
+    };
+  `;
+
+  const workerBlobUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
+  let worker: Worker;
+  try {
+    worker = new Worker(workerBlobUrl);
+  } catch (err) {
+    URL.revokeObjectURL(workerBlobUrl);
+    return Promise.reject(err);
+  }
+
+  let nextId = 1;
+  let terminated = false;
+  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+
+  const rejectAll = (reason: Error) => {
+    for (const entry of pending.values()) {
+      entry.reject(reason);
+    }
+    pending.clear();
+  };
+
+  worker.onmessage = (ev: MessageEvent) => {
+    const { id, ok, result, error } = ev.data || {};
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (ok) entry.resolve(result);
+    else entry.reject(new Error(error || 'Worker operation failed'));
+  };
+
+  worker.onerror = (ev: ErrorEvent) => {
+    const msg = ev.message || 'Classic FFmpeg worker error';
+    rejectAll(new Error(msg));
+  };
+
+  const send = (type: string, data?: any): Promise<any> => {
+    if (terminated) {
+      return Promise.reject(new Error('FFmpeg worker terminated'));
+    }
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      worker.postMessage({ id, type, data });
+    });
+  };
+
+  const client: WasmFfmpegClient = {
+    loaded: false,
+    mount: (fsType, options, mountPoint) => send('MOUNT', { fsType, options, mountPoint }),
+    unmount: (mountPoint) => send('UNMOUNT', { mountPoint }),
+    createDir: (path) => send('CREATE_DIR', { path }),
+    writeFile: (path, bytes) => send('WRITE_FILE', { path, bytes }),
+    deleteFile: (path) => send('DELETE_FILE', { path }),
+    exec: (args) => send('EXEC', { args }),
+    readFile: (path) => send('READ_FILE', { path }),
+    terminate: () => {
+      if (terminated) return;
+      terminated = true;
+      client.loaded = false;
+      rejectAll(new Error('FFmpeg worker terminated'));
+      try {
+        worker.terminate();
+      } catch {}
+      URL.revokeObjectURL(workerBlobUrl);
+    },
+  };
+
+  return withTimeout(send('LOAD', { coreURL, wasmURL }), timeoutMs, `UMD load (${baseURL})`)
+    .then(() => {
+      client.loaded = true;
+      return client;
+    })
+    .catch((err) => {
+      client.terminate();
+      throw err;
+    });
+}
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -506,7 +733,7 @@ function parsePngDimensions(bytes: Uint8Array): { width: number; height: number 
   };
 }
 
-async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<any> {
+async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<WasmFfmpegClient> {
   if (wasmFfmpegInstance?.loaded) {
     return wasmFfmpegInstance;
   }
@@ -515,34 +742,130 @@ async function getLoadedWasmFFmpeg(onProgress?: (msg: string) => void): Promise<
   }
 
   wasmFfmpegLoadPromise = (async () => {
-    const { FFmpeg } = await import('@ffmpeg/ffmpeg');
-    const { toBlobURL } = await import('@ffmpeg/util');
-
-    const ffmpeg = new FFmpeg();
-    const coreMirrors = [
+    const umdMirrors = [
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd',
+      'https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd',
+      'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd',
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd',
+    ];
+    const esmMirrors = [
       'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
+      'https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
       'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
       'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm',
     ];
 
-    let lastErr: unknown = null;
-    for (const baseURL of coreMirrors) {
+    const attemptErrors: string[] = [];
+
+    // Pass 1: Classic Blob Worker + UMD direct HTTPS (best Firefox/HarmonyOS/tablet compatibility + streaming WASM)
+    for (const baseURL of umdMirrors) {
       try {
         if (onProgress) {
           onProgress('กำลังโหลดตัวถอดรหัส FFmpeg ในเบราว์เซอร์ (โหลดครั้งแรก ~30MB)...');
         }
-        const coreURL = await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript');
-        const wasmURL = await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm');
-        await ffmpeg.load({ coreURL, wasmURL });
-        wasmFfmpegInstance = ffmpeg;
-        return ffmpeg;
+        const client = await createClassicUmdWasmClient(baseURL, 45000);
+        wasmFfmpegInstance = client;
+        return client;
       } catch (err) {
-        lastErr = err;
-        console.warn(`FFmpeg WASM core mirror failed (${baseURL}):`, err);
+        const msg = describeError(err);
+        attemptErrors.push(`UMD(${new URL(baseURL).host}): ${msg}`);
+        console.warn(`Classic UMD FFmpeg mirror failed (${baseURL}):`, err);
       }
     }
 
-    throw lastErr instanceof Error ? lastErr : new Error('Failed to load FFmpeg WASM core.');
+    // Pass 2: @ffmpeg/ffmpeg Module Worker + Direct HTTPS ESM
+    const { FFmpeg } = await import('@ffmpeg/ffmpeg');
+    for (const baseURL of esmMirrors) {
+      const ffmpeg = new FFmpeg();
+      try {
+        if (onProgress) {
+          onProgress('กำลังลองโหลดตัวถอดรหัส FFmpeg (โหมดสำรอง ESM)...');
+        }
+        await withTimeout(
+          ffmpeg.load({
+            coreURL: `${baseURL}/ffmpeg-core.js`,
+            wasmURL: `${baseURL}/ffmpeg-core.wasm`,
+          }),
+          45000,
+          `ESM load (${baseURL})`
+        );
+        const client: WasmFfmpegClient = {
+          loaded: true,
+          mount: (fsType, options, mountPoint) => ffmpeg.mount(fsType as any, options, mountPoint),
+          unmount: (mountPoint) => ffmpeg.unmount(mountPoint),
+          createDir: (path) => ffmpeg.createDir(path),
+          writeFile: (path, data) => ffmpeg.writeFile(path, data),
+          deleteFile: (path) => ffmpeg.deleteFile(path),
+          exec: (args) => ffmpeg.exec(args),
+          readFile: (path) => ffmpeg.readFile(path),
+          terminate: () => {
+            client.loaded = false;
+            try {
+              ffmpeg.terminate();
+            } catch {}
+          },
+        };
+        wasmFfmpegInstance = client;
+        return client;
+      } catch (err) {
+        try {
+          ffmpeg.terminate();
+        } catch {}
+        const msg = describeError(err);
+        attemptErrors.push(`ESM(${new URL(baseURL).host}): ${msg}`);
+        console.warn(`ESM direct FFmpeg mirror failed (${baseURL}):`, err);
+      }
+    }
+
+    // Pass 3: @ffmpeg/ffmpeg Module Worker + Validated Blob URL ESM (revokes blob URLs immediately after load)
+    for (const baseURL of esmMirrors.slice(0, 2)) {
+      const ffmpeg = new FFmpeg();
+      let coreBlobUrl = '';
+      let wasmBlobUrl = '';
+      try {
+        if (onProgress) {
+          onProgress('กำลังลองโหลดตัวถอดรหัส FFmpeg (โหมดสำรอง Blob)...');
+        }
+        coreBlobUrl = await fetchValidatedBlobUrl(`${baseURL}/ffmpeg-core.js`, 'text/javascript', 30000);
+        wasmBlobUrl = await fetchValidatedBlobUrl(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm', 60000);
+        await withTimeout(
+          ffmpeg.load({ coreURL: coreBlobUrl, wasmURL: wasmBlobUrl }),
+          45000,
+          `Blob ESM load (${baseURL})`
+        );
+        const client: WasmFfmpegClient = {
+          loaded: true,
+          mount: (fsType, options, mountPoint) => ffmpeg.mount(fsType as any, options, mountPoint),
+          unmount: (mountPoint) => ffmpeg.unmount(mountPoint),
+          createDir: (path) => ffmpeg.createDir(path),
+          writeFile: (path, data) => ffmpeg.writeFile(path, data),
+          deleteFile: (path) => ffmpeg.deleteFile(path),
+          exec: (args) => ffmpeg.exec(args),
+          readFile: (path) => ffmpeg.readFile(path),
+          terminate: () => {
+            client.loaded = false;
+            try {
+              ffmpeg.terminate();
+            } catch {}
+          },
+        };
+        wasmFfmpegInstance = client;
+        return client;
+      } catch (err) {
+        try {
+          ffmpeg.terminate();
+        } catch {}
+        const msg = describeError(err);
+        attemptErrors.push(`Blob(${new URL(baseURL).host}): ${msg}`);
+        console.warn(`ESM blob FFmpeg mirror failed (${baseURL}):`, err);
+      } finally {
+        if (coreBlobUrl) URL.revokeObjectURL(coreBlobUrl);
+        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+      }
+    }
+
+    const summary = Array.from(new Set(attemptErrors)).slice(0, 3).join(' | ');
+    throw new Error(summary || 'Failed to load FFmpeg WASM core.');
   })();
 
   try {
@@ -565,7 +888,6 @@ async function captureViaClientWasmFFmpeg(
 ): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> {
   const runTask = async (): Promise<{ dataUrl: string; width: number; height: number } | { error: string }> => {
     try {
-      const { FFFSType } = await import('@ffmpeg/ffmpeg');
       const ffmpeg = await getLoadedWasmFFmpeg(onProgress);
 
       if (wasmMountedBlob !== blob || !wasmInputPath) {
@@ -579,7 +901,7 @@ async function captureViaClientWasmFFmpeg(
         try {
           await ffmpeg.createDir('/input').catch(() => {});
           await ffmpeg.mount(
-            FFFSType.WORKERFS,
+            'WORKERFS',
             { blobs: [{ name: 'input.mp4', data: blob }] },
             '/input'
           );
@@ -650,7 +972,7 @@ async function captureViaClientWasmFFmpeg(
       return { dataUrl, width, height };
     } catch (err: any) {
       console.warn('Client WASM FFmpeg capture failed:', err);
-      return { error: err?.message || String(err) };
+      return { error: describeError(err) };
     }
   };
 
